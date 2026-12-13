@@ -108,7 +108,19 @@ search_nodes(query: str, node_type: str="")     # Full-text property search
 aggregate(node_type, field, operation)          # count/sum/avg/min/max/list
 ```
 
-**Server entry point:** Use `FastMCP.run(transport="streamable-http", host, port, path="/mcp")`. Init DB and seed on startup.
+**Server entry point:** Read `MCP_HOST` / `MCP_PORT` at module level and pass them to the **`FastMCP()` constructor** (not to `run()`). Call `mcp.run(transport="streamable-http")` with no host/port arguments. Init DB and seed on startup.
+
+```python
+_host = os.getenv("MCP_HOST", "0.0.0.0")
+_port = int(os.getenv("MCP_PORT", "8000"))
+mcp = FastMCP("home-equity-kg", host=_host, port=_port)
+
+def main():
+    init_db(); seed_database()
+    mcp.run(transport="streamable-http")   # host/port NOT passed here
+```
+
+> **Important:** `mcp[cli]>=1.3.0,<2.0.0` — pin below v2 to retain the FastMCP API. MCP v2 renames the package structure and breaks this code.
 
 **Config (.env):** `MCP_HOST`, `MCP_PORT` (default 8000), `DB_PATH`.
 
@@ -116,7 +128,7 @@ aggregate(node_type, field, operation)          # count/sum/avg/min/max/list
 
 ## Project 2: `langgraph-agent` — LangGraph Agent Service
 
-**Tech:** Python, LangGraph (`>=0.2.50`), langchain-core, langchain-anthropic, langchain-openai, langchain-mcp-adapters, FastAPI, python-dotenv, pydantic
+**Tech:** Python, LangGraph (`>=0.2.50`), langchain-core, langchain-anthropic, langchain-openai, langchain-mcp-adapters (`0.1.0`), FastAPI, python-dotenv, pydantic
 
 **Purpose:** 5-stage LangGraph pipeline that takes a natural-language question, queries the MCP server, and returns a structured answer with recommendations. Exposes two endpoints: `POST /query` (sync) and `POST /stream` (SSE with live pipeline events).
 
@@ -149,37 +161,132 @@ class AgentState(TypedDict, total=False):
 
 **Graph edges:** linear `classify_intent → plan_query → execute → synthesize_answer → generate_recommendations → END`.
 
-### LLM Factory
+### LLM Factory + Provider-Agnostic Structured Output
+
+**`llm.py`** exports two things:
 
 ```python
-def get_llm():
-    provider = os.getenv("LLM_PROVIDER", "anthropic")  # or "openai"
-    model = os.getenv("LLM_MODEL", "claude-sonnet-4-6")
-    # Return ChatAnthropic or ChatOpenAI with temperature=0
+def get_llm() -> BaseChatModel:
+    """Return the configured LLM. Supports anthropic | openai | nvidia."""
+    provider = os.getenv("LLM_PROVIDER", "anthropic").lower()
+    model    = os.getenv("LLM_MODEL", "claude-sonnet-4-6")
+    if provider == "anthropic":
+        from langchain_anthropic import ChatAnthropic
+        return ChatAnthropic(model=model, api_key=os.getenv("ANTHROPIC_API_KEY"), temperature=0)
+    elif provider == "openai":
+        from langchain_openai import ChatOpenAI
+        return ChatOpenAI(model=model, api_key=os.getenv("OPENAI_API_KEY"), temperature=0)
+    elif provider == "nvidia":
+        from langchain_openai import ChatOpenAI      # use OpenAI adapter with NVIDIA base URL
+        return ChatOpenAI(model=model, api_key=os.getenv("NVIDIA_API_KEY"),
+                          base_url="https://integrate.api.nvidia.com/v1", temperature=0)
+    raise ValueError(f"Unsupported LLM_PROVIDER: {provider!r}")
+```
+
+```python
+_NATIVE_STRUCTURED = {"anthropic", "openai"}
+
+async def invoke_structured(messages: list, schema: Type[T]) -> T:
+    """
+    Provider-aware structured output.
+    - anthropic/openai: use native .with_structured_output()
+    - nvidia/others:   inject JSON schema instruction into last user message,
+                       then regex-extract and model_validate_json() the response
+    """
+    provider = os.getenv("LLM_PROVIDER", "anthropic").lower()
+    llm = get_llm()
+    if provider in _NATIVE_STRUCTURED:
+        return await llm.with_structured_output(schema).ainvoke(messages)
+    # Prompt-based fallback: inject JSON schema, extract with regex
+    schema_json = json.dumps(schema.model_json_schema(), indent=2)
+    instruction = ("\n\nYou MUST respond with ONLY a valid JSON object matching:\n" + schema_json)
+    patched = list(messages)
+    for i in range(len(patched) - 1, -1, -1):
+        msg = patched[i]
+        if isinstance(msg, dict) and msg.get("role") == "user":
+            patched[i] = {"role": "user", "content": msg["content"] + instruction}
+            break
+    response = await llm.ainvoke(patched)
+    return schema.model_validate_json(_extract_json(response.content))
+```
+
+All nodes that need structured output (`intent_classifier`, `query_planner`, `recommender`) call `invoke_structured([system_msg, user_msg], SchemaClass)` instead of `llm.with_structured_output(SchemaClass).ainvoke(...)` directly.
+
+**`.env` supports three providers:**
+```env
+LLM_PROVIDER=nvidia            # anthropic | openai | nvidia
+LLM_MODEL=meta/llama-3.1-70b-instruct
+ANTHROPIC_API_KEY=sk-ant-...
+OPENAI_API_KEY=sk-...
+NVIDIA_API_KEY=nvapi-...       # free tier at build.nvidia.com
 ```
 
 ### FastAPI App
 
-**Lifespan:** Connect MCP client via `MultiServerMCPClient({name: {url, transport: "streamable_http"}})`, call `client.get_tools()`, compile `build_graph(tools)`, store on `app.state`.
+**Lifespan — persistent MCP session:** `MultiServerMCPClient` in `langchain-mcp-adapters 0.1.0` no longer supports `async with` as a context manager. Use `client.session(server_name)` to open a persistent session for the app lifetime, and call `load_mcp_tools(session)` inside it. The `yield` must stay inside the `async with` block so the session stays alive.
+
+```python
+from langchain_mcp_adapters.client import MultiServerMCPClient
+from langchain_mcp_adapters.tools import load_mcp_tools
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    mcp_url  = os.getenv("MCP_SERVER_URL",  "http://localhost:8000/mcp")
+    mcp_name = os.getenv("MCP_SERVER_NAME", "home_equity_kg")
+    client = MultiServerMCPClient({mcp_name: {"url": mcp_url, "transport": "streamable_http"}})
+    async with client.session(mcp_name) as session:
+        tools = await load_mcp_tools(session)
+        app.state.mcp_client = client
+        app.state.tools      = tools
+        app.state.graph      = build_graph(tools)
+        yield                # <-- must be INSIDE the async with block
+```
 
 **CORS:** `allow_origins=["*"]` for frontend dev.
 
-**`POST /stream` SSE endpoint:** Use `graph.astream_events({"question": q}, version="v2")` and map events:
+**`POST /stream` SSE endpoint:** Use `graph.astream_events({"question": q}, version="v2")` with a **stateful `EventMapper` class**. Using `metadata.langgraph_node` (not event name matching) is the reliable primary signal for which pipeline node is active — it is present on every LLM and tool event.
 
 ```python
 PIPELINE_NODES = {"classify_intent","plan_query","execute","synthesize_answer","generate_recommendations"}
 
-# Map these LangGraph event types to your own schema:
-# on_chain_start  WHERE name IN PIPELINE_NODES  → {type:"node_start", node, timestamp}
-# on_chain_end    WHERE name IN PIPELINE_NODES  → {type:"node_end", node, output, timestamp}
-# on_chat_model_start WHERE metadata.langgraph_node IN PIPELINE_NODES → {type:"llm_start", node, model, prompt_preview}
-# on_chat_model_end   WHERE metadata.langgraph_node IN PIPELINE_NODES → {type:"llm_end", node, model, tokens:{input,output}}
-# on_tool_start   WHERE metadata.langgraph_node IN PIPELINE_NODES → {type:"tool_start", node, tool_name, tool_input}
-# on_tool_end     WHERE metadata.langgraph_node IN PIPELINE_NODES → {type:"tool_end", node, tool_name, tool_output}
-# Always emit: run_start (before loop), run_end (finally), error (except)
+class EventMapper:
+    """Stateful mapper — tracks active node via metadata.langgraph_node."""
+    def __init__(self, run_id: str):
+        self.run_id  = run_id
+        self._active = None   # currently active pipeline node
+
+    def map(self, event: dict) -> list[dict]:
+        kind     = event.get("event", "")
+        meta     = event.get("metadata", {})
+        node     = meta.get("langgraph_node")           # primary signal
+        out_evts = []
+
+        if node and node in PIPELINE_NODES and node != self._active:
+            if self._active:
+                out_evts.append(self._node_end(self._active))
+            self._active = node
+            out_evts.append(self._node_start(node))
+
+        if kind == "on_chat_model_start" and self._active:
+            out_evts.append({...})     # llm_start with model + prompt_preview
+        if kind == "on_chat_model_end" and self._active:
+            out_evts.append({...})     # llm_end with tokens
+        if kind == "on_tool_start" and self._active:
+            out_evts.append({...})     # tool_start with tool_name + input
+        if kind == "on_tool_end" and self._active:
+            out_evts.append({...})     # tool_end with output
+        return out_evts
+
+    def flush(self) -> list[dict]:
+        """Call in finally — emits the last node_end if still active."""
+        if self._active:
+            evts = [self._node_end(self._active)]
+            self._active = None
+            return evts
+        return []
 ```
 
-**Config (.env):** `LLM_PROVIDER`, `LLM_MODEL`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `MCP_SERVER_URL` (default `http://localhost:8000/mcp`), `AGENT_PORT` (default 8001).
+**Config (.env):** `LLM_PROVIDER`, `LLM_MODEL`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `NVIDIA_API_KEY`, `MCP_SERVER_URL` (default `http://localhost:8000/mcp`), `MCP_SERVER_NAME`, `AGENT_HOST`, `AGENT_PORT` (default 8001).
 
 ---
 
@@ -216,9 +323,9 @@ interface Message { id, role: 'user'|'assistant', content, intent?, recommendati
 
 ## Project 4: `agent-explorer` — Live Observability Dashboard
 
-**Tech:** Vite + React 18 + TypeScript, Tailwind CSS, @xyflow/react v12, react-router-dom v6, lucide-react
+**Tech:** Vite + React 18 + TypeScript, Tailwind CSS, @xyflow/react v12, Mermaid v11, react-router-dom v6, lucide-react
 
-**Purpose:** Independent observability app. Connects to any agent's SSE stream endpoint, shows a live ReactFlow pipeline diagram that updates as events arrive, a trace panel with expandable LLM and tool call details, and a run history (localStorage, 50 runs max).
+**Purpose:** Independent observability app. Connects to any agent's SSE stream endpoint, shows a live ReactFlow pipeline diagram that updates as events arrive, a trace panel with expandable LLM and tool call details, a run history, and a full end-to-end Mermaid flow diagram for completed runs.
 
 ### Data Types
 
@@ -241,38 +348,49 @@ interface RunTrace {
 - Saves completed run to localStorage via `appendToHistory(run)`
 - Exposes: `{ currentRun, isStreaming, startRun(url, question), cancel }`
 
-### ReactFlow Diagram (`PipelineDiagram`)
+### ReactFlow Diagram (`PipelineDiagram`) — Live View
 
-5 horizontal custom nodes (`pipelineNode` type), positioned `x = 50 + i * 220, y = 120`:
+5 horizontal custom nodes (`pipelineNode` type), positioned `x = 50 + i * 220, y = 90`.
 
-```
-[Intent Classifier] → [Query Planner] → [MCP Executor] → [Answer Synthesis] → [Recommendations]
-```
+**Elite dark theme — node background is ALWAYS `#111827`** regardless of status. Only the border and CSS animation class change:
+- `idle`:    `#1e293b` border, no animation
+- `running`: `#6366f1` border, `neon-indigo` CSS keyframe animation (pulsing indigo glow)
+- `done`:    `#10b981` border, `neon-green` CSS keyframe animation (steady green glow)
+- `error`:   `#ef4444` border, `neon-red` CSS keyframe animation (urgent red flash)
 
-**Node styling by status:**
-- `idle`: gray border, white background
-- `running`: blue border, `animate-pulse` glow (CSS animation `pulse-ring`)
-- `done`: green border, green background tint
-- `error`: red border, red background tint
+**Stats strip ALWAYS rendered at fixed height** — when no stats available, render an invisible placeholder `<span className="invisible">0</span>`. This prevents `fitView` from recalculating the viewport and shifting nodes when stats appear during the run.
 
-**Edge styling:** dashed gray when idle → animated green when source is done → solid green when both done.
+**Edge styling:** dashed gray when idle → animated indigo when source is done but target is idle → solid green when both done.
 
-**Node shows when done:** LLM call count (🤖), tool call count (🔧), duration in seconds.
-
-Pass `nodes` and `edges` as derived state (no `useNodesState`) since diagram is read-only. Set `nodesDraggable={false}`, `nodesConnectable={false}`.
+**ReactFlow config:** `fitViewOptions={{ padding: 0.25, minZoom: 0.3, maxZoom: 1 }}`, `panOnDrag={false}`, `zoomOnScroll={false}`, `nodesDraggable={false}`.
 
 ### Trace Panel (`TracePanel`)
 
-Right-side panel (40% width). Collapsible sections per node showing:
-- Node name + status badge + duration
-- LLM cards: model name, token counts (expandable to show prompt preview)
-- Tool cards: tool name (expandable to show input/output JSON)
+Right-side panel (40% width). Collapsible sections per node with status-colored borders (indigo/green/red). Inside each section:
+- LLM cards: collapsible, show model + token counts in header, expandable to prompt preview
+- Tool cards: collapsible, show tool name, expandable to input/output JSON
 
-### Three Pages
+### CSS Animations (`index.css`)
 
-**`/` ExplorerPage:** Split layout — ReactFlow diagram (60%) + TracePanel (40%). Top bar with question input + Ask/Stop button. Live stats strip (LLM calls, tool calls, token counts, duration, run_id).
+```css
+@keyframes neon-indigo { 0%,100% { box-shadow: 0 0 8px #6366f1, 0 0 22px rgba(99,102,241,.55), ... } 50% { ... } }
+@keyframes neon-green  { ... }
+@keyframes neon-red    { ... }
+@keyframes dot-bounce  { 0%,80%,100% { transform:translateY(0) } 40% { transform:translateY(-5px) } }
+@keyframes fade-in-up  { from { opacity:0; transform:translateY(6px) } to { opacity:1; transform:translateY(0) } }
 
-**`/history` HistoryPage:** Table of past runs (timestamp, question, status, duration, LLM/tool counts). Expandable row shows event timeline with timestamps.
+.node-running { animation: neon-indigo 1.8s ease-in-out infinite; }
+.node-done    { animation: neon-green  3.5s ease-in-out infinite; }
+.node-error   { animation: neon-red   1.2s ease-in-out infinite; }
+```
+
+### Four Pages
+
+**`/` ExplorerPage:** Split layout — ReactFlow live diagram (60%) + TracePanel (40%). Top bar with question input + Ask/Stop button. Live stats strip with "View Flow" button when run completes.
+
+**`/history` HistoryPage:** Dark-themed list of past runs. Expandable row shows SSE event timeline. Each completed run has a "View Flow" button linking to `/flow/:runId`.
+
+**`/flow/:runId` FlowPage:** Renders a Mermaid `flowchart TD` for a completed run from history. Each pipeline stage becomes a subgraph containing the LLM calls (with model + tokens) and MCP tool calls (with tool name) that ran inside it. Use `mermaid.initialize({ startOnLoad: false, theme: 'dark' })` at module level, then `mermaid.render(uniqueId, chartString)` in a `useEffect` and set the returned SVG as innerHTML.
 
 **`/settings` SettingsPage:** Configure `streamUrl` (default `http://localhost:8001/stream`), `queryUrl`, agent name. Saved to `explorer:config` in localStorage.
 
@@ -292,9 +410,17 @@ Right-side panel (40% width). Collapsible sections per node showing:
 
 6. **localStorage only** — no backend for the frontends. Agents, conversations, and run history all persist client-side.
 
-7. **`astream_events(version="v2")`** — use `metadata.langgraph_node` to identify which pipeline node an LLM or tool event belongs to.
+7. **`astream_events(version="v2")` + `EventMapper` class** — use `metadata.langgraph_node` (not event name matching) as the primary signal for which pipeline node is active. Stateful `EventMapper` tracks `_active` node and emits `node_start` / `node_end` on transitions. Call `mapper.flush()` in the SSE `finally` block to emit the last `node_end`.
 
-8. **Seed data quality** — the KG must include at least one delinquent loan, one closed/paid-off loan, co-borrower relationships, multi-property ownership, and varied risk ratings to demonstrate interesting traversal paths.
+8. **`invoke_structured()` helper** — provider-aware structured output. Native `.with_structured_output()` for anthropic/openai; prompt-injected JSON schema + `model_validate_json()` for NVIDIA and other non-tool-calling providers.
+
+9. **Persistent MCP session** — wrap the entire FastAPI lifespan in `async with client.session(mcp_name) as session:` and `yield` inside it. This keeps the HTTP connection alive and prevents `ClosedResourceError` from DELETE requests when the session is used after teardown.
+
+10. **FastMCP constructor host/port** — pass `host`/`port` to `FastMCP()` constructor, NOT to `mcp.run()`. Pin `mcp[cli]>=1.3.0,<2.0.0` to avoid MCP v2 API breakage.
+
+11. **Fixed-height ReactFlow nodes** — always render the stats strip at fixed height (use invisible placeholder when empty) to prevent `fitView` from recalculating the viewport and clipping early nodes as stats appear during the run.
+
+12. **Seed data quality** — the KG must include at least one delinquent loan, one closed/paid-off loan, co-borrower relationships, multi-property ownership, and varied risk ratings to demonstrate interesting traversal paths.
 
 ---
 
@@ -318,8 +444,8 @@ repo-root/
 │
 ├── langgraph-agent/
 │   ├── src/
-│   │   ├── main.py         (FastAPI, CORS, /query, /stream, event mapper, lifespan)
-│   │   ├── llm.py          (get_llm factory)
+│   │   ├── main.py         (FastAPI, CORS, /query, /stream, EventMapper class, persistent lifespan)
+│   │   ├── llm.py          (get_llm factory + invoke_structured helper, anthropic/openai/nvidia)
 │   │   └── agent/
 │   │       ├── state.py    (AgentState TypedDict)
 │   │       ├── graph.py    (build_graph(tools) → compiled StateGraph)
@@ -345,18 +471,20 @@ repo-root/
 │
 └── agent-explorer/
     ├── src/
-    │   ├── App.tsx          (BrowserRouter, 3 routes)
+    │   ├── App.tsx          (BrowserRouter, 4 routes: / /history /settings /flow/:runId)
+    │   ├── index.css        (Tailwind + neon-indigo/green/red keyframe animations)
     │   ├── types.ts         (NodeStatus, StreamEvent, RunTrace, AgentConfig)
     │   ├── lib/storage.ts   (getConfig/saveConfig, getHistory/appendToHistory/clearHistory)
     │   ├── hooks/
     │   │   └── useAgentStream.ts
     │   ├── components/
-    │   │   ├── PipelineDiagram.tsx   (@xyflow/react, custom pipelineNode type)
+    │   │   ├── PipelineDiagram.tsx   (@xyflow/react, elite dark theme, neon glow, fixed-height)
     │   │   └── TracePanel.tsx        (collapsible node sections, LLM + tool cards)
     │   └── pages/
-    │       ├── ExplorerPage.tsx
-    │       ├── HistoryPage.tsx
-    │       └── SettingsPage.tsx
+    │       ├── ExplorerPage.tsx      (live view + "View Flow" button when done)
+    │       ├── HistoryPage.tsx       (dark theme, "View Flow" button per run)
+    │       ├── SettingsPage.tsx
+    │       └── FlowPage.tsx          (Mermaid flowchart TD for completed run)
     └── index.html, package.json, vite.config.ts, tailwind.config.js, tsconfig.json
 ```
 
@@ -371,7 +499,10 @@ After building, verify:
 - [ ] `curl -X POST http://localhost:8001/query -H "Content-Type: application/json" -d '{"question":"What data is available?"}'` returns a JSON answer
 - [ ] `curl -X POST http://localhost:8001/stream -d '{"question":"List all borrowers"}' -H "Content-Type: application/json"` returns `data:` lines
 - [ ] Chat UI at `:5173` can add an agent and receive a formatted answer
-- [ ] Explorer at `:5174` shows all 5 nodes turning green sequentially during a question
-- [ ] Explorer history page shows the run after it completes
+- [ ] Explorer at `:5174` shows all 5 nodes turning green sequentially during a question (neon glow)
+- [ ] Explorer history page shows the run after it completes with "View Flow" button
+- [ ] Clicking "View Flow" renders a Mermaid diagram with one subgraph per stage
+- [ ] FlowPage shows LLM calls (model + tokens) and tool calls inside each stage subgraph
 - [ ] `get_nodes_by_type("Loan", '{"status":"delinquent"}')` returns `loan_005`
 - [ ] `find_path("borrower_001", "lender_001")` returns a 3-node path through `loan_001`
+- [ ] NVIDIA provider works: set `LLM_PROVIDER=nvidia`, `LLM_MODEL=meta/llama-3.1-70b-instruct`

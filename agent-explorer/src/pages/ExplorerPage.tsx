@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { History, Settings, Send, Loader2, XCircle, Telescope } from 'lucide-react'
+import { History, Settings, Send, Loader2, XCircle, Telescope, GitBranch } from 'lucide-react'
 import PipelineDiagram from '../components/PipelineDiagram'
 import TracePanel from '../components/TracePanel'
 import { useAgentStream } from '../hooks/useAgentStream'
@@ -118,6 +118,20 @@ export default function ExplorerPage() {
             <span className="text-slate-700 font-mono truncate hidden md:block">
               {run.run_id.slice(0, 16)}…
             </span>
+            {run.status === 'done' && (
+              <button
+                onClick={() => navigate(`/flow/${run.run_id}`)}
+                className="flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-medium transition-all ml-auto"
+                style={{
+                  background: 'rgba(99,102,241,0.12)',
+                  color: '#a5b4fc',
+                  border: '1px solid rgba(99,102,241,0.3)',
+                }}
+                title="View full E2E pipeline flow diagram"
+              >
+                <GitBranch className="w-3 h-3" /> View Flow
+              </button>
+            )}
           </div>
         )}
       </div>
