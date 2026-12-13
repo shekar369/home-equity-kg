@@ -20,8 +20,13 @@ from database import init_db
 from seed_data import seed_database
 import graph_ops as g
 
+_host = os.getenv("MCP_HOST", "0.0.0.0")
+_port = int(os.getenv("MCP_PORT", "8000"))
+
 mcp = FastMCP(
     "home-equity-kg",
+    host=_host,
+    port=_port,
     instructions=(
         "Knowledge graph of Home Equity lending data. "
         "Nodes: Borrower, Property, Loan, Lender, CreditScore, Appraisal, "
@@ -173,10 +178,8 @@ def aggregate(node_type: str, field: str, operation: str) -> str:
 def main() -> None:
     init_db()
     seed_database()
-    host = os.getenv("MCP_HOST", "0.0.0.0")
-    port = int(os.getenv("MCP_PORT", "8000"))
-    print(f"Starting MCP Knowledge Graph server on http://{host}:{port}/mcp")
-    mcp.run(transport="streamable-http", host=host, port=port, path="/mcp")
+    print(f"Starting MCP Knowledge Graph server on http://{_host}:{_port}/mcp")
+    mcp.run(transport="streamable-http")
 
 
 if __name__ == "__main__":

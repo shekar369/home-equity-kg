@@ -1,6 +1,6 @@
 from pydantic import BaseModel, Field
 from typing import Literal
-from llm import get_llm
+from llm import invoke_structured
 from agent.state import AgentState
 
 _SYSTEM = """You are an intent classifier for a Home Equity knowledge-graph question-answering system.
@@ -26,10 +26,11 @@ class IntentResult(BaseModel):
 
 
 async def classify_intent(state: AgentState) -> dict:
-    llm = get_llm()
-    structured = llm.with_structured_output(IntentResult)
-    result: IntentResult = await structured.ainvoke([
-        {"role": "system", "content": _SYSTEM},
-        {"role": "user", "content": state["question"]},
-    ])
+    result = await invoke_structured(
+        [
+            {"role": "system", "content": _SYSTEM},
+            {"role": "user", "content": state["question"]},
+        ],
+        IntentResult,
+    )
     return {"intent": result.intent, "intent_reasoning": result.reasoning}

@@ -1,6 +1,6 @@
 import json
 from pydantic import BaseModel, Field
-from llm import get_llm
+from llm import invoke_structured
 from agent.state import AgentState, ToolCallPlan
 
 _SYSTEM = """You are a query planner for a Home Equity knowledge-graph system.
@@ -63,17 +63,18 @@ class QueryPlan(BaseModel):
 
 
 async def plan_query(state: AgentState) -> dict:
-    llm = get_llm()
-    structured = llm.with_structured_output(QueryPlan)
     prompt = (
         f"Question: {state['question']}\n"
         f"Classified intent: {state['intent']} — {state.get('intent_reasoning', '')}\n\n"
         "Produce a tool call plan to answer this question."
     )
-    result: QueryPlan = await structured.ainvoke([
-        {"role": "system", "content": _SYSTEM},
-        {"role": "user", "content": prompt},
-    ])
+    result = await invoke_structured(
+        [
+            {"role": "system", "content": _SYSTEM},
+            {"role": "user", "content": prompt},
+        ],
+        QueryPlan,
+    )
     plan: list[ToolCallPlan] = [
         {"tool_name": c.tool_name, "arguments": c.arguments, "purpose": c.purpose}
         for c in result.tool_calls

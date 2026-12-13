@@ -26,6 +26,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from langchain_mcp_adapters.client import MultiServerMCPClient
+from langchain_mcp_adapters.tools import load_mcp_tools
 from agent.graph import build_graph
 
 
@@ -49,61 +50,87 @@ def _safe(obj: Any, limit: int = 3000) -> Any:
         return str(obj)[:limit]
 
 
-def map_langgraph_event(event: dict, run_id: str) -> dict | None:
-    evt = event.get("event", "")
-    name = event.get("name", "")
-    meta = event.get("metadata", {})
-    data = event.get("data", {})
-    current_node = meta.get("langgraph_node", "")
+class EventMapper:
+    """Statefully translates raw LangGraph astream_events into typed SSE events.
 
-    if evt == "on_chain_start" and name in PIPELINE_NODES:
-        return {"type": "node_start", "run_id": run_id, "node": name, "timestamp": _now()}
+    Uses metadata.langgraph_node as the primary tracking signal — reliable across
+    all LangGraph versions. Detects node transitions on the FIRST event that
+    carries a new node tag, so node_start fires immediately rather than waiting
+    for the previous on_chain_end. Also handles explicit on_chain_end for an
+    immediate node_end emission with the node's output payload.
+    """
 
-    if evt == "on_chain_end" and name in PIPELINE_NODES:
-        return {
-            "type": "node_end", "run_id": run_id, "node": name, "timestamp": _now(),
-            "output": _safe(data.get("output")),
-        }
+    def __init__(self, run_id: str) -> None:
+        self.run_id = run_id
+        self._active: str | None = None  # currently executing pipeline node
 
-    if evt == "on_chat_model_start" and current_node in PIPELINE_NODES:
-        messages = data.get("input", {}).get("messages", [])
-        return {
-            "type": "llm_start", "run_id": run_id, "node": current_node,
-            "model": name, "timestamp": _now(),
-            "prompt_preview": _safe(messages, 500),
-        }
+    def process(self, event: dict) -> list[dict]:
+        evt  = event.get("event", "")
+        name = event.get("name", "")
+        meta = event.get("metadata", {})
+        data = event.get("data", {})
+        node = meta.get("langgraph_node", "")
 
-    if evt == "on_chat_model_end" and current_node in PIPELINE_NODES:
-        output = data.get("output")
-        usage: dict = {}
-        if hasattr(output, "usage_metadata") and output.usage_metadata:
-            usage = dict(output.usage_metadata)
-        elif isinstance(output, dict):
-            usage = output.get("usage_metadata") or {}
-        return {
-            "type": "llm_end", "run_id": run_id, "node": current_node,
-            "model": name, "timestamp": _now(),
-            "tokens": {
-                "input": usage.get("input_tokens", 0),
-                "output": usage.get("output_tokens", 0),
-            },
-        }
+        out: list[dict] = []
 
-    if evt == "on_tool_start" and current_node in PIPELINE_NODES:
-        return {
-            "type": "tool_start", "run_id": run_id, "node": current_node,
-            "tool_name": name, "timestamp": _now(),
-            "tool_input": _safe(data.get("input")),
-        }
+        # ── Transition detection via metadata.langgraph_node ──────────────────
+        # Fires on the very first event carrying a new pipeline node tag.
+        if node in PIPELINE_NODES and node != self._active:
+            if self._active:
+                out.append({"type": "node_end", "run_id": self.run_id,
+                            "node": self._active, "timestamp": _now()})
+            out.append({"type": "node_start", "run_id": self.run_id,
+                        "node": node, "timestamp": _now()})
+            self._active = node
 
-    if evt == "on_tool_end" and current_node in PIPELINE_NODES:
-        return {
-            "type": "tool_end", "run_id": run_id, "node": current_node,
-            "tool_name": name, "timestamp": _now(),
-            "tool_output": _safe(data.get("output")),
-        }
+        # ── Explicit on_chain_end: immediate node_end with output ─────────────
+        if evt == "on_chain_end" and name in PIPELINE_NODES and name == self._active:
+            out.append({"type": "node_end", "run_id": self.run_id,
+                        "node": name, "timestamp": _now(),
+                        "output": _safe(data.get("output"))})
+            self._active = None
+            return out
 
-    return None
+        # ── LLM events ────────────────────────────────────────────────────────
+        if evt == "on_chat_model_start" and node in PIPELINE_NODES:
+            messages = data.get("input", {}).get("messages", [])
+            out.append({"type": "llm_start", "run_id": self.run_id, "node": node,
+                        "model": name, "timestamp": _now(),
+                        "prompt_preview": _safe(messages, 500)})
+
+        elif evt == "on_chat_model_end" and node in PIPELINE_NODES:
+            output = data.get("output")
+            usage: dict = {}
+            if hasattr(output, "usage_metadata") and output.usage_metadata:
+                usage = dict(output.usage_metadata)
+            elif isinstance(output, dict):
+                usage = output.get("usage_metadata") or {}
+            out.append({"type": "llm_end", "run_id": self.run_id, "node": node,
+                        "model": name, "timestamp": _now(),
+                        "tokens": {"input": usage.get("input_tokens", 0),
+                                   "output": usage.get("output_tokens", 0)}})
+
+        # ── Tool events ───────────────────────────────────────────────────────
+        elif evt == "on_tool_start" and node in PIPELINE_NODES:
+            out.append({"type": "tool_start", "run_id": self.run_id, "node": node,
+                        "tool_name": name, "timestamp": _now(),
+                        "tool_input": _safe(data.get("input"))})
+
+        elif evt == "on_tool_end" and node in PIPELINE_NODES:
+            out.append({"type": "tool_end", "run_id": self.run_id, "node": node,
+                        "tool_name": name, "timestamp": _now(),
+                        "tool_output": _safe(data.get("output"))})
+
+        return out
+
+    def flush(self) -> list[dict]:
+        """Emit final node_end for any node still active when the graph finishes."""
+        if self._active:
+            ev = {"type": "node_end", "run_id": self.run_id,
+                  "node": self._active, "timestamp": _now()}
+            self._active = None
+            return [ev]
+        return []
 
 
 # ── Pydantic models ───────────────────────────────────────────────────────────
@@ -129,11 +156,13 @@ async def lifespan(app: FastAPI):
     mcp_url = os.getenv("MCP_SERVER_URL", "http://localhost:8000/mcp")
     mcp_name = os.getenv("MCP_SERVER_NAME", "home_equity_kg")
     print(f"Connecting to MCP server: {mcp_url}")
-    async with MultiServerMCPClient(
+    client = MultiServerMCPClient(
         {mcp_name: {"url": mcp_url, "transport": "streamable_http"}}
-    ) as client:
-        tools = client.get_tools()
+    )
+    async with client.session(mcp_name) as session:
+        tools = await load_mcp_tools(session)
         print(f"Loaded {len(tools)} MCP tools: {[t.name for t in tools]}")
+        app.state.mcp_client = client
         app.state.tools = tools
         app.state.graph = build_graph(tools)
         yield
@@ -199,6 +228,7 @@ async def stream_query(request: QueryRequest):
         raise HTTPException(status_code=422, detail="question must not be empty.")
 
     run_id = str(uuid.uuid4())
+    mapper = EventMapper(run_id)
 
     async def event_generator():
         yield f"data: {json.dumps({'type': 'run_start', 'run_id': run_id, 'question': request.question, 'timestamp': _now()})}\n\n"
@@ -206,12 +236,16 @@ async def stream_query(request: QueryRequest):
             async for raw_event in app.state.graph.astream_events(
                 {"question": request.question}, version="v2"
             ):
-                mapped = map_langgraph_event(raw_event, run_id)
-                if mapped:
-                    yield f"data: {json.dumps(mapped)}\n\n"
+                try:
+                    for mapped in mapper.process(raw_event):
+                        yield f"data: {json.dumps(mapped)}\n\n"
+                except Exception:
+                    pass  # never crash the stream on a single bad event
         except Exception as exc:
             yield f"data: {json.dumps({'type': 'error', 'run_id': run_id, 'error': str(exc), 'timestamp': _now()})}\n\n"
         finally:
+            for ev in mapper.flush():
+                yield f"data: {json.dumps(ev)}\n\n"
             yield f"data: {json.dumps({'type': 'run_end', 'run_id': run_id, 'timestamp': _now()})}\n\n"
 
     return StreamingResponse(

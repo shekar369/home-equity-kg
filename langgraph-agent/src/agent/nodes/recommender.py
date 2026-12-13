@@ -1,6 +1,6 @@
 import json
 from pydantic import BaseModel, Field
-from llm import get_llm
+from llm import invoke_structured
 from agent.state import AgentState
 
 _SYSTEM = """You are a Home Equity lending advisor generating follow-up recommendations.
@@ -24,8 +24,6 @@ class Recommendations(BaseModel):
 
 
 async def generate_recommendations(state: AgentState) -> dict:
-    llm = get_llm()
-    structured = llm.with_structured_output(Recommendations)
     prompt = (
         f"Original question: {state['question']}\n\n"
         f"Answer provided:\n{state.get('answer', '')}\n\n"
@@ -33,8 +31,11 @@ async def generate_recommendations(state: AgentState) -> dict:
         + json.dumps([r.get("result") for r in state.get("tool_results", [])], indent=2)[:2000]
         + "\n\nSuggest 2–4 follow-up questions or next steps."
     )
-    result: Recommendations = await structured.ainvoke([
-        {"role": "system", "content": _SYSTEM},
-        {"role": "user", "content": prompt},
-    ])
+    result = await invoke_structured(
+        [
+            {"role": "system", "content": _SYSTEM},
+            {"role": "user", "content": prompt},
+        ],
+        Recommendations,
+    )
     return {"recommendations": result.recommendations}
