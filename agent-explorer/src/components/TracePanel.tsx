@@ -36,27 +36,27 @@ function StatusBadge({ status }: { status: NodeStatus }) {
 function LLMCard({ start, end }: { start: StreamEvent; end?: StreamEvent }) {
   const [open, setOpen] = useState(false)
   return (
-    <div className="rounded-xl border border-indigo-900/60 bg-indigo-950/40 text-xs mb-1.5 overflow-hidden">
+    <div className="rounded-lg border border-slate-800 bg-slate-900 text-xs mb-1.5 overflow-hidden">
       <button
-        className="w-full flex items-center justify-between px-3 py-2 text-left hover:bg-indigo-900/20 transition-colors"
+        className="w-full flex items-center justify-between px-3 py-2 text-left hover:bg-slate-800/60 transition-colors"
         onClick={() => setOpen(o => !o)}
       >
-        <span className="flex items-center gap-2 text-indigo-300 font-medium">
+        <span className="flex items-center gap-2 text-slate-300 font-medium">
           <BrainCircuit className="w-3.5 h-3.5 text-indigo-400" />
-          <span className="truncate max-w-[100px]">{start.model ?? 'LLM'}</span>
+          <span className="truncate max-w-[110px]">{start.model ?? 'LLM'}</span>
           {end?.tokens && (
-            <span className="text-indigo-500 font-normal">
+            <span className="text-slate-500 font-normal">
               {end.tokens.input}↓&nbsp;{end.tokens.output}↑
             </span>
           )}
         </span>
         {open
-          ? <ChevronDown  className="w-3 h-3 text-indigo-500 flex-shrink-0" />
-          : <ChevronRight className="w-3 h-3 text-indigo-500 flex-shrink-0" />
+          ? <ChevronDown  className="w-3 h-3 text-slate-500 flex-shrink-0" />
+          : <ChevronRight className="w-3 h-3 text-slate-500 flex-shrink-0" />
         }
       </button>
       {open && start.prompt_preview && (
-        <pre className="px-3 pb-2.5 text-indigo-200/70 overflow-x-auto whitespace-pre-wrap break-all max-h-40 overflow-y-auto border-t border-indigo-900/40 pt-2 font-mono">
+        <pre className="px-3 pb-2.5 text-slate-400 overflow-x-auto whitespace-pre-wrap break-all max-h-40 overflow-y-auto border-t border-slate-800 pt-2 font-mono">
           {JSON.stringify(start.prompt_preview, null, 2)}
         </pre>
       )}
@@ -69,34 +69,34 @@ function LLMCard({ start, end }: { start: StreamEvent; end?: StreamEvent }) {
 function ToolCard({ start, end }: { start: StreamEvent; end?: StreamEvent }) {
   const [open, setOpen] = useState(false)
   return (
-    <div className="rounded-xl border border-violet-900/60 bg-violet-950/40 text-xs mb-1.5 overflow-hidden">
+    <div className="rounded-lg border border-slate-800 bg-slate-900 text-xs mb-1.5 overflow-hidden">
       <button
-        className="w-full flex items-center justify-between px-3 py-2 text-left hover:bg-violet-900/20 transition-colors"
+        className="w-full flex items-center justify-between px-3 py-2 text-left hover:bg-slate-800/60 transition-colors"
         onClick={() => setOpen(o => !o)}
       >
-        <span className="flex items-center gap-2 text-violet-300 font-medium">
+        <span className="flex items-center gap-2 text-slate-300 font-medium">
           <Zap className="w-3.5 h-3.5 text-violet-400" />
           {start.tool_name ?? 'tool'}
         </span>
         {open
-          ? <ChevronDown  className="w-3 h-3 text-violet-500 flex-shrink-0" />
-          : <ChevronRight className="w-3 h-3 text-violet-500 flex-shrink-0" />
+          ? <ChevronDown  className="w-3 h-3 text-slate-500 flex-shrink-0" />
+          : <ChevronRight className="w-3 h-3 text-slate-500 flex-shrink-0" />
         }
       </button>
       {open && (
-        <div className="px-3 pb-2.5 pt-1.5 border-t border-violet-900/40 space-y-2">
+        <div className="px-3 pb-2.5 pt-1.5 border-t border-slate-800 space-y-2">
           {start.tool_input != null && (
             <div>
-              <span className="text-violet-400 font-semibold uppercase tracking-wide" style={{ fontSize: 10 }}>Input</span>
-              <pre className="text-violet-200/70 overflow-x-auto whitespace-pre-wrap break-all max-h-28 overflow-y-auto font-mono mt-0.5">
+              <span className="text-slate-500 font-semibold uppercase tracking-wide" style={{ fontSize: 10 }}>Input</span>
+              <pre className="text-slate-400 overflow-x-auto whitespace-pre-wrap break-all max-h-28 overflow-y-auto font-mono mt-0.5">
                 {JSON.stringify(start.tool_input, null, 2)}
               </pre>
             </div>
           )}
           {end?.tool_output != null && (
             <div>
-              <span className="text-violet-400 font-semibold uppercase tracking-wide" style={{ fontSize: 10 }}>Output</span>
-              <pre className="text-violet-200/70 overflow-x-auto whitespace-pre-wrap break-all max-h-36 overflow-y-auto font-mono mt-0.5">
+              <span className="text-slate-500 font-semibold uppercase tracking-wide" style={{ fontSize: 10 }}>Output</span>
+              <pre className="text-slate-400 overflow-x-auto whitespace-pre-wrap break-all max-h-36 overflow-y-auto font-mono mt-0.5">
                 {JSON.stringify(end.tool_output, null, 2)}
               </pre>
             </div>
@@ -139,15 +139,10 @@ function NodeSection({ stageId, label, icon, status, events, startTime, endTime 
     )
   }
 
-  const headerBg =
-    status === 'running' ? 'rgba(99,102,241,0.08)' :
-    status === 'done'    ? 'rgba(22,163,74,0.06)'  :
-    status === 'error'   ? 'rgba(220,38,38,0.08)'  : 'transparent'
-
   const borderColor =
-    status === 'running' ? '#4338ca' :
-    status === 'done'    ? '#166534' :
-    status === 'error'   ? '#991b1b' : '#1e293b'
+    status === 'running' ? '#6366f1' :
+    status === 'done'    ? '#10b981' :
+    status === 'error'   ? '#ef4444' : '#1e293b'
 
   return (
     <div
@@ -155,8 +150,7 @@ function NodeSection({ stageId, label, icon, status, events, startTime, endTime 
       style={{ borderColor }}
     >
       <button
-        className="w-full flex items-center justify-between px-3 py-2.5 text-left transition-colors"
-        style={{ background: headerBg }}
+        className="w-full flex items-center justify-between px-3 py-2.5 text-left hover:bg-slate-800/40 transition-colors"
         onClick={() => setOpen(o => !o)}
       >
         <div className="flex items-center gap-2">
@@ -178,7 +172,7 @@ function NodeSection({ stageId, label, icon, status, events, startTime, endTime 
       </button>
 
       {open && (
-        <div className="px-3 pb-3 pt-2 border-t" style={{ borderColor, background: 'rgba(8,13,26,0.6)' }}>
+        <div className="px-3 pb-3 pt-2 border-t border-slate-800 bg-slate-950/40">
           {llmStarts.length === 0 && toolStarts.length === 0 && status !== 'running' && (
             <p className="text-xs text-slate-600 italic">No sub-events recorded.</p>
           )}
